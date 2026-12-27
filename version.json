@@ -1,0 +1,9 @@
+{
+  "version": "1.6.0",
+  "notes": "1. 新增单实例保护：重复启动不再抢热键，截图前不会莫名切窗口；2. 自动升级上线，可在软件内检测并更新；3. 程序更名为「快速截图 Speed Screenshot」。",
+  "exe": "https://github.com/skeatx/speed-screenshot/releases/download/v1.6.0/SpeedScreenshot.exe",
+  "mirror": "https://ghfast.top/https://github.com/skeatx/speed-screenshot/releases/download/v1.6.0/SpeedScreenshot.exe",
+  "sha256": "46ae68e4e26612d4ecbc16eed256b4cbd5686a9f98a75702c9f6e7123162f23c",
+  "releasedAt": "2026-12-27 17:25",
+  "sizeMB": 54.6
+}
