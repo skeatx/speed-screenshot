@@ -18,7 +18,7 @@ from pathlib import Path
 from PyQt5.QtWidgets import (
     QApplication, QSystemTrayIcon, QMenu, QAction, QWidget,
     QPushButton, QColorDialog, QMessageBox, QStyle, QLabel,
-    QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLineEdit
+    QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLineEdit, QSlider
 )
 from PyQt5.QtCore import Qt, QRect, QPoint, QPointF, QTimer, QThread, pyqtSignal, QObject, QByteArray, QSize, QRectF, QPropertyAnimation, QEasingCurve, QEvent, QAbstractNativeEventFilter
 from PyQt5.QtGui import (
@@ -78,9 +78,10 @@ _DEFAULT_CONFIG = {
         "default_color": "#ff3b30",
         "default_width": 3
     },
-    # 自动升级：把装载新版本的目录（共享盘路径）或 http 地址填到 source 里即可生效
+    # 自动升级：发布版默认指向 jsDelivr CDN 上的版本清单，留空即可关掉检查；
+    # 也可以改成共享盘目录（\\server\share\快速截图）或其它 http 地址。
     "update": {
-        "source": "",
+        "source": "https://cdn.jsdelivr.net/gh/skeatx/speed-screenshot@main",
         "check_hours": 6,
         "snooze_until": 0
     }
@@ -184,7 +185,7 @@ print(f"[启动] 百度翻译" + ("已配置" if TRANS_APPID and TRANS_SECRET el
 # 自动升级：读更新源里的 version.json，有新版本就提示，确认后下载替换重启
 # 更新源可以是共享盘目录（\\server\share\快速截图）或 http(s) 地址
 # ============================================================
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 EXE_NAME = "快速截图.exe"
 
 
@@ -961,8 +962,54 @@ class _HandLive(object):
         return out
 
 
+class _JumpSlider(QSlider):
+    """点哪跳哪的滑块。
+    Qt 原生点轨道是按 pageStep 走一页，量程小时（比如 1~10）一点就直接跳到最大/最小；
+    这里改成：按下即按点击位置定位，按住拖动持续跟随光标，手感是连续的。"""
+
+    _HANDLE_W = 12
+
+    def _value_at(self, x):
+        span = max(1, self.width() - self._HANDLE_W)
+        ratio = (float(x) - self._HANDLE_W / 2.0) / span
+        ratio = 0.0 if ratio < 0 else (1.0 if ratio > 1 else ratio)
+        lo, hi = self.minimum(), self.maximum()
+        return int(round(lo + ratio * (hi - lo)))
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and self.orientation() == Qt.Horizontal:
+            self.setSliderDown(True)
+            self.setValue(self._value_at(e.pos().x()))
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self.isSliderDown():
+            self.setValue(self._value_at(e.pos().x()))
+            e.accept()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self.isSliderDown():
+            self.setValue(self._value_at(e.pos().x()))
+            self.setSliderDown(False)
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+
 
 class AnnotateWindow(QWidget):
+    # 文字最多能被拖出图片边缘多少像素。窗口大小随文字撑大，撑太大在 Windows 上
+    # 移动窗口会抖，所以从源头限死一个合理的活动范围。
+    _TEXT_DRAG_MARGIN = 300
+    # 图片四周留白（正位状态）。以前是 max(w,h)*0.35 —— 全屏截图会算出 896px 的超大边距，
+    # 窗口尺寸因此涨到 4352x2560（比屏幕大得多），每帧重绘要 85ms，一拖窗口就抖。
+    # 线条本来就裁剪在图片内，边距只需要给文字和顶部动作条一点余地。
+    _NORMAL_PAD = 24
+
     def __init__(self, pixmap: QPixmap, global_pos=None):
         super().__init__()
         self.origin_pix = pixmap
@@ -980,6 +1027,7 @@ class AnnotateWindow(QWidget):
         self.selected_stroke_idx = -1
         self.dragging_text_idx = -1
         self.dragging_stroke_idx = -1
+        self._text_drag_expanded = False   # 拖字期间窗口已一次性扩到最大范围
         self.font_size = _LAST_STYLE.get("font_size", 17)
         self._rotation = 0.0
         self._rotating = False
@@ -1005,6 +1053,7 @@ class AnnotateWindow(QWidget):
             b.setToolTip(tip)
             b.setStyleSheet(self._btn_style)
             b.setFocusPolicy(Qt.NoFocus)   # 别抢键盘焦点，否则点完按钮 Delete 键就失效
+            b.setCursor(Qt.PointingHandCursor)
             return b
 
         # 色点
@@ -1012,6 +1061,7 @@ class AnnotateWindow(QWidget):
         self.btn_color.setFixedSize(28, 28)
         self.btn_color.setFocusPolicy(Qt.NoFocus)
         self.btn_color.setToolTip("颜色（滚轮切换）")
+        self.btn_color.setCursor(Qt.PointingHandCursor)
         self._update_color_btn()
         self.btn_color.clicked.connect(self._show_color_popup)
         self.color_popup = None
@@ -1043,7 +1093,7 @@ class AnnotateWindow(QWidget):
 
         # 字体大小滑块
         from PyQt5.QtWidgets import QSlider, QGridLayout
-        self.font_slider = QSlider(Qt.Horizontal, self)
+        self.font_slider = _JumpSlider(Qt.Horizontal, self)
         self.font_slider.setFixedSize(56, 20)
         self.font_slider.setRange(10, 24)
         self.font_slider.setValue(self.font_size)
@@ -1057,7 +1107,7 @@ class AnnotateWindow(QWidget):
             QSlider::sub-page:horizontal { background:#333; border-radius:1px; }
         """)
 
-        # 数字框（撤销/重做）
+        # 数字框（撤销/重做）——已不显示在工具栏上，只是为了兼容旧引用保留对象
         self.undo_label = QLabel("0", self)
         self.undo_label.setFixedSize(40, 28)
         self.undo_label.setAlignment(Qt.AlignCenter)
@@ -1066,6 +1116,7 @@ class AnnotateWindow(QWidget):
             "background:#e8e8e8; border-radius:6px; color:#333; font-size:13px;"
             "font-family:Microsoft YaHei; font-weight:bold;"
         )
+        self.undo_label.hide()
 
         # 旋转
         self.btn_rotate = _make_btn("rotate", "旋转 90°")
@@ -1091,26 +1142,41 @@ class AnnotateWindow(QWidget):
         lay.setSpacing(6)
         widgets = [self.btn_color, self.btn_hand, self.btn_voice, self.btn_text, self.btn_translate,
                    self.btn_invert, self.font_slider,
-                   self.undo_label, self.btn_rotate, self.btn_mirror, self.btn_save, self.btn_done]
+                   self.btn_rotate, self.btn_mirror, self.btn_save, self.btn_done]
         for i, w in enumerate(widgets):
             lay.addWidget(w, 0, i, Qt.AlignVCenter)
         self.toolbar.adjustSize()
 
-        # 工具栏自动隐藏
+        # 工具栏自动隐藏（淡入淡出 + 悬停热区，鼠标停在按钮上时永远不会消失）
         self._toolbar_hidden = False
+        self._tb_alpha = 1.0
+        self._tb_effect = None
+        self._fade_target = 1.0
+        self._fade_timer = None
+        self._hover_hot = True
+        self._suppress_drag = False
         self._idle_timer = QTimer(self)
         self._idle_timer.setSingleShot(True)
         self._idle_timer.timeout.connect(self._hide_toolbar)
-        self._idle_timer.start(1500)
+        # 轮询光标：鼠标移到按钮子控件上时 overlay 收不到 move 事件，靠它兜住
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setInterval(70)
+        self._hover_timer.timeout.connect(self._hover_tick)
+        self._hover_timer.start()
         # 右键单击延迟切换（避免双击时误切换）
         self._right_timer = QTimer(self)
         self._right_timer.setSingleShot(True)
         self._right_timer.timeout.connect(self._do_right_switch)
         self._right_pending = None
 
-        # 留边距防止旋转后切角
+        # 留边距防止旋转后切角。只留一点点：窗口越大，移动窗口时整窗重绘越慢、越抖
         import math
-        self._pad = int(max(pixmap.width(), pixmap.height()) * 0.35)
+        self._pad = self._NORMAL_PAD
+        self._win_drag_pm = None
+        # 拖窗兜底巡检：松手事件万一丢了，也别让"暂停重绘"卡死界面
+        self._drag_guard = QTimer(self)
+        self._drag_guard.setInterval(200)
+        self._drag_guard.timeout.connect(self._guard_window_drag)
         self._bump_h = 16          # 工具栏上方凸起把手的高度
         self.toolbar_h = 64        # 顶部预留：凸起 + 胶囊 + 间距
         win_w = max(pixmap.width() + self._pad * 2, self.toolbar.width() + 16)
@@ -1124,6 +1190,8 @@ class AnnotateWindow(QWidget):
             self.move(QApplication.desktop().availableGeometry().center()
                       - self.rect().center())
         self._layout_toolbar()
+        # 一上来就按「图片 + 常驻拖字余量」把窗口定到位：之后拖字/松手都不用再改窗口尺寸
+        self._apply_content_layout()
 
         self.voice_thread = None
         self.voice_worker = None
@@ -1161,7 +1229,108 @@ class AnnotateWindow(QWidget):
         self.update()
 
     def _layout_toolbar(self):
-        self.toolbar.move((self.width() - self.toolbar.width()) // 2, 20)
+        """工具栏位置由 _apply_content_layout 算好（_tb_local，窗口坐标），这里只负责摆上去。
+        没算过时退回老规则：横向居中于图片、纵向压在内容上边缘之上。"""
+        tbw = self.toolbar.width()
+        p = getattr(self, '_tb_local', None)
+        if p is None:
+            cx = self._pix_x + self.origin_pix.width() / 2.0
+            x = int(round(cx - tbw / 2.0))
+            y = int(getattr(self, '_content_top', self.toolbar_h + 4)) - 48
+        else:
+            x, y = int(round(p.x())), int(round(p.y()))
+        # 任何情况下都不能被窗口边界切掉
+        x = max(0, min(x, max(0, self.width() - tbw)))
+        y = max(0, min(y, max(0, self.height() - self.toolbar.height())))
+        self.toolbar.move(x, y)
+
+    def _start_window_drag(self, e):
+        """开始拖整个窗口：优先用系统原生拖窗（startSystemMove）。
+        原生拖窗由 Windows 直接搬窗口，比自己在 mouseMove 里逐帧 move() 顺滑得多。
+        再把当前整窗画面抓成一张位图，拖动期间只贴这张图 —— 否则每帧都要
+        重新画图片+线条+文字（实测整屏截图一次 85ms，约 11fps，看起来就是抖）。"""
+        self._win_drag_pm = None
+        self._drag_pos = e.globalPos() - self.frameGeometry().topLeft()
+        self._native_moving = False
+        try:
+            wh = self.windowHandle()
+            if wh is not None and wh.startSystemMove():
+                self._native_moving = True
+        except Exception:
+            self._native_moving = False
+        if self._native_moving:
+            # 系统在搬窗口、画面内容完全不变 → 直接把重绘关掉，零开销，最顺
+            try:
+                self.setUpdatesEnabled(False)
+            except Exception:
+                pass
+        else:
+            # 回退到逐帧 move()：拖动期间只贴一张整窗位图，别每帧重画
+            self._win_drag_pm = self._window_snapshot()
+        self._drag_guard.start()
+        return self._drag_pos
+
+    def _guard_window_drag(self):
+        """兜底巡检：松手事件丢失时（比如在窗口外松开），恢复状态与重绘开关"""
+        if getattr(self, '_drag_pos', None) is None:
+            self._drag_guard.stop()
+            return
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            holding = (user32.GetAsyncKeyState(0x01) & 0x8000) or (user32.GetAsyncKeyState(0x04) & 0x8000)
+            if holding:
+                return
+        except Exception:
+            return
+        try:
+            del self._drag_pos
+        except Exception:
+            pass
+        self._drag_guard.stop()
+        self._end_window_drag()
+        try:
+            self.unsetCursor()
+        except Exception:
+            pass
+
+    def _window_snapshot(self):
+        """整窗截图（含透明边），拖动期间当画面贴上去用。
+        先把缓存清空，grab() 才会真的走一遍绘制流程。"""
+        self._win_drag_pm = None
+        try:
+            pm = self.grab()
+            if not pm.isNull():
+                return pm
+        except Exception:
+            pass
+        return None
+
+    def _end_window_drag(self):
+        self._native_moving = False
+        self._win_drag_pm = None
+        try:
+            self.setUpdatesEnabled(True)
+        except Exception:
+            pass
+        self.update()
+
+    def moveEvent(self, e):
+        super().moveEvent(e)
+        # 窗口被移动（包括系统原生拖窗）后刷新锚点，免得下次重排把图片/动作条拽回旧位置
+        if getattr(self, '_in_layout', False):
+            return
+        try:
+            self._tb_g = self.toolbar.mapToGlobal(QPoint(0, 0))
+        except Exception:
+            pass
+
+    def _tb_strip_bottom(self):
+        """工具栏区（含凸起把手）在窗口里的下边界，用于判断光标是否在顶部区域"""
+        try:
+            return int(self.toolbar.geometry().bottom() + self._bump_h + 8)
+        except Exception:
+            return self.toolbar_h
 
     def _capsule_rect(self):
         """胶囊本体的绘制矩形（窗口坐标）"""
@@ -1174,27 +1343,92 @@ class AnnotateWindow(QWidget):
         cx = g.center().x()
         return QRectF(cx - bw / 2 - 9, g.top() - self._bump_h, bw + 18, self._bump_h + 8)
 
+    def _tb_hot(self):
+        """光标是否落在工具栏热区（胶囊 + 凸起把手 + 顶部整条），留 10px 余量"""
+        try:
+            pos = self.mapFromGlobal(QCursor.pos())
+        except Exception:
+            return False
+        if self.toolbar.geometry().adjusted(-10, -10, 10, 10).contains(pos):
+            return True
+        if self._bump_rect().adjusted(-10, -4, 10, 4).contains(QPointF(pos)):
+            return True
+        if pos.y() <= self._tb_strip_bottom():
+            return True
+        return False
+
+    def _hover_tick(self):
+        """只要光标在热区，工具栏就保持显示；离开超过 1.2 秒才淡出"""
+        hot = self._tb_hot()
+        self._hover_hot = hot
+        if hot:
+            self._idle_timer.stop()
+            if self._toolbar_hidden or self._tb_alpha < 0.99:
+                self._show_toolbar()
+        elif not self._toolbar_hidden and not self._idle_timer.isActive():
+            self._idle_timer.start(1200)
+
+    def _fade_to(self, target):
+        if abs(self._fade_target - target) < 0.01 and self._fade_timer is not None \
+                and not self._fade_timer.isActive():
+            return
+        self._fade_target = target
+        if self._fade_timer is None:
+            self._fade_timer = QTimer(self)
+            self._fade_timer.setInterval(16)
+            self._fade_timer.timeout.connect(self._fade_step)
+        if not self._fade_timer.isActive():
+            self._fade_timer.start()
+
+    def _fade_step(self):
+        d = self._fade_target - self._tb_alpha
+        if abs(d) <= 0.12:
+            self._tb_alpha = self._fade_target
+        else:
+            self._tb_alpha += 0.18 if d > 0 else -0.18
+        self._apply_tb_alpha()
+        self.update()
+        if abs(self._tb_alpha - self._fade_target) < 0.001:
+            self._fade_timer.stop()
+
+    def _apply_tb_alpha(self):
+        try:
+            from PyQt5.QtWidgets import QGraphicsOpacityEffect
+            if self._tb_effect is None:
+                self._tb_effect = QGraphicsOpacityEffect(self.toolbar)
+                self.toolbar.setGraphicsEffect(self._tb_effect)
+            self._tb_effect.setOpacity(max(0.0, min(1.0, self._tb_alpha)))
+            if self._tb_alpha <= 0.02:
+                self.toolbar.setVisible(False)
+            else:
+                self.toolbar.setVisible(True)
+        except Exception:
+            self.toolbar.setVisible(self._tb_alpha > 0.02)
+
     def _hide_toolbar(self):
         # 翻译模式期间工具栏保持显示，避免看起来像“退出了翻译”
         if self._translate_mode:
             return
-        # 鼠标在工具栏区域上时不隐藏
-        pos = self.mapFromGlobal(QCursor.pos())
-        if self.toolbar.geometry().contains(pos) or self._bump_rect().contains(QPointF(pos)):
-            self._idle_timer.start(1000)
+        # 光标还在热区里就绝不隐藏（这是“点了按钮切不过去”的主因）
+        if self._tb_hot():
+            self._hover_hot = True
+            self._idle_timer.start(1200)
             return
-        # 录音中不隐藏
+        # 录音中 / 颜色面板开着时也不隐藏
         if self.voice_thread and self.voice_thread.isRunning():
             return
+        if self.color_popup and self.color_popup.isVisible():
+            return
         self._toolbar_hidden = True
-        self.toolbar.hide()
+        self._fade_to(0.0)
         self.update()
 
     def _show_toolbar(self):
-        if self._toolbar_hidden:
-            self._toolbar_hidden = False
-            self.toolbar.show()
-            self.update()
+        self._toolbar_hidden = False
+        self._tb_alpha = max(self._tb_alpha, 0.01)
+        self._fade_to(1.0)
+        self.toolbar.raise_()
+        self.update()
 
     def _update_color_btn(self):
         # 圆形色点
@@ -1251,7 +1485,7 @@ class AnnotateWindow(QWidget):
         outer.addWidget(preview_lbl, 1, 4)
 
         # 第三排：笔宽滑块居中
-        pen_slider = QSlider(Qt.Horizontal, popup)
+        pen_slider = _JumpSlider(Qt.Horizontal, popup)
         pen_slider.setFixedWidth(130)
         pen_slider.setRange(1, 10)
         pen_slider.setValue(self.pen_width)
@@ -1260,7 +1494,15 @@ class AnnotateWindow(QWidget):
             QSlider::handle:horizontal { background: #333; width: 12px; height: 12px; margin: -5px 0; border-radius: 6px; }
             QSlider::sub-page:horizontal { background: #333; border-radius: 1px; }
         """)
-        pen_slider.valueChanged.connect(lambda w: (setattr(self, 'pen_width', w), update_preview(w)))
+        def on_width(w):
+            self.pen_width = w
+            update_preview(w)
+            _remember_style(width=w)
+            # 如果此时有一条线是选中状态，拖滑块就直接改这条线的粗细
+            self._resize_selected_stroke(w)
+        pen_slider.valueChanged.connect(on_width)
+        pen_slider.sliderPressed.connect(self._begin_width_drag)
+        pen_slider.sliderReleased.connect(self._end_width_drag)
         # 居中：跨5列
         outer.addWidget(pen_slider, 2, 0, 1, 5, Qt.AlignHCenter)
 
@@ -1326,6 +1568,54 @@ class AnnotateWindow(QWidget):
             cur.mergeCharFormat(fmt)
             te.setTextCursor(cur)
             te._edit_color = color.name().upper()
+
+    def _begin_width_drag(self):
+        """开始拖笔宽滑块：先拍一张快照，整段拖动只记一次撤销。"""
+        self._width_before = None
+        idx = getattr(self, 'selected_stroke_idx', -1)
+        te = getattr(self, '_text_edit', None)
+        if te is not None and te.isVisible():
+            return
+        if 0 <= idx < len(self.strokes):
+            import copy
+            self._width_before = (copy.deepcopy(self.strokes), copy.deepcopy(self.texts))
+
+    def _end_width_drag(self):
+        before = getattr(self, '_width_before', None)
+        self._width_before = None
+        if before is None:
+            return
+        idx = getattr(self, 'selected_stroke_idx', -1)
+        if idx < 0 or idx >= len(self.strokes) or idx >= len(before[0]):
+            return
+        try:
+            old_w = float(before[0][idx][1])
+            new_w = float(self.strokes[idx][1])
+        except Exception:
+            return
+        if abs(old_w - new_w) < 0.01:
+            return      # 只是点了一下没改粗细，不占一条撤销记录
+        self.undo_history.append(before)
+        self.redo_stack.clear()
+        self._update_undo_label()
+
+    def _resize_selected_stroke(self, width):
+        """把选中线条的粗细改成 width（拖动过程中实时改，撤销在松手时记）。"""
+        idx = getattr(self, 'selected_stroke_idx', -1)
+        if idx < 0 or idx >= len(self.strokes):
+            return False
+        te = getattr(self, '_text_edit', None)
+        if te is not None and te.isVisible():
+            return False
+        try:
+            color, old_w, pts, hand = _stroke_parts(self.strokes[idx])
+        except Exception:
+            return False
+        if abs(float(old_w) - float(width)) < 0.01:
+            return False
+        self.strokes[idx] = (color, int(width), pts, hand)
+        self.update()
+        return True
 
     def _on_pen_width(self, w):
         self.pen_width = w
@@ -1486,6 +1776,7 @@ class AnnotateWindow(QWidget):
         if obj == self.btn_rotate:
             if e.type() == QEvent.MouseButtonPress:
                 self._pre_btn_global = self.btn_rotate.mapToGlobal(QPoint(0, 0))
+                self._commit_open_text_edit()   # 先把正在输入的字落定，免得跟着旋转跑丢
                 self._rotation += 90
                 self._adjust_for_rotation()
                 self.update()
@@ -1542,6 +1833,7 @@ class AnnotateWindow(QWidget):
                 return
             self._snapshot()
             self.texts.append((pt, text, QColor(self.pen_color), pt.x()))
+        self._fit_content_to_window(True)   # 字变长/换了行数后窗口可能要变大，别让字被窗口切掉
         self.update()
 
     def _start_recording(self, pos):
@@ -1591,6 +1883,7 @@ class AnnotateWindow(QWidget):
                                                self.origin_pix.height() / 3)
         self._snapshot()
         self.texts.append((pt, text, QColor(self.pen_color), pt.x()))
+        self._fit_content_to_window(True)
         self.update()
 
     def on_voice_fail(self, msg):
@@ -1960,19 +2253,27 @@ class AnnotateWindow(QWidget):
         _log_line("已水平镜像")
 
     def _compose_final(self):
-        """把图片 + 线条 + 文字（含旋转）合成一张成品图。"""
+        """把图片 + 线条 + 文字（含旋转）合成一张成品图。
+        尺寸用「图片+文字」的整体外接框，保证旋转后伸出图片外的文字也完整保留。"""
         import math
         w = self.origin_pix.width()
         h = self.origin_pix.height()
         a = math.radians(self._rotation)
-        bw = abs(w * math.cos(a)) + abs(h * math.sin(a))
-        bh = abs(w * math.sin(a)) + abs(h * math.cos(a))
-        final = QPixmap(int(bw), int(bh))
-        final.fill(Qt.transparent)
+        left, top, right, bottom = self._rotation_content_bbox()
+        cw = max(1, int(right - left))
+        ch = max(1, int(bottom - top))
+        final = QPixmap(cw, ch)
+        # 底色用白色：旋转后外接框的四个角本来就是空的，
+        # 留透明在微信/看图工具里会显示成黑块，看着像"截坏了"
+        final.fill(QColor(255, 255, 255))
         p = QPainter(final)
         p.setRenderHint(QPainter.Antialiasing)
+        # 旋转中心（图片中心）在这张成品图里的像素坐标：内容框左上角就是像素 0,0，
+        # 相对坐标为 0 的位置在 (0-left, 0-top)
+        ccx = -left
+        ccy = -top
         # 旋转绘制图片和线条
-        p.translate(bw / 2, bh / 2)
+        p.translate(ccx, ccy)
         p.rotate(self._rotation)
         p.translate(-w / 2, -h / 2)
         p.drawPixmap(0, 0, self.origin_pix)
@@ -1988,9 +2289,9 @@ class AnnotateWindow(QWidget):
             for pt in pts[1:]:
                 path.lineTo(QPointF(pt.x(), pt.y()))
             p.drawPath(path)
-        # 文字不旋转，以中心为锚点绘制
+        # 文字不旋转，以内容框中心为锚点绘制
         p.resetTransform()
-        p.translate(bw / 2, bh / 2)
+        p.translate(ccx, ccy)
         p.setFont(QFont("Microsoft YaHei", self.font_size, QFont.Bold))
         fm = p.fontMetrics()
         line_h = int(self.font_size * 1.8)
@@ -2045,6 +2346,12 @@ class AnnotateWindow(QWidget):
         self.close()
 
     def paintEvent(self, e):
+        # 拖动整个窗口期间：画面上没有任何变化，直接贴拖动开始时抓好的位图
+        if getattr(self, '_win_drag_pm', None) is not None and not self._win_drag_pm.isNull():
+            p = QPainter(self)
+            p.drawPixmap(0, 0, self._win_drag_pm)
+            p.end()
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
 
@@ -2138,7 +2445,9 @@ class AnnotateWindow(QWidget):
                 p.drawText(int(wx), int(start_y + i * line_h), line)
 
         # 胶囊工具栏 + 上方凸起把手（一体成型）
-        if not getattr(self, '_toolbar_hidden', False):
+        tb_a = getattr(self, '_tb_alpha', 1.0)
+        if not getattr(self, '_toolbar_hidden', False) and tb_a > 0.02:
+            p.setOpacity(max(0.0, min(1.0, tb_a)))
             g = self._capsule_rect()
             path = QPainterPath()
             path.addRoundedRect(g, g.height() / 2, g.height() / 2)
@@ -2160,6 +2469,7 @@ class AnnotateWindow(QWidget):
             p.setPen(QPen(QColor(222, 222, 222), 1))
             p.setBrush(QColor(255, 255, 255, 245))
             p.drawPath(path)
+            p.setOpacity(1.0)
 
     def _screen_to_image(self, sx, sy):
         """窗口坐标 -> 旋转后图片内坐标"""
@@ -2263,25 +2573,189 @@ class AnnotateWindow(QWidget):
         bottom = start_y + (len(lines) - 1) * line_h + fm.descent()
         return (wx, top, wx + max_line_w, bottom)
 
-    def _adjust_for_rotation(self):
-        """旋转后重新计算窗口大小和图片位置，让工具栏始终对齐旋转后图片上边缘"""
+    def _clamp_text_pt_in_window(self, pt, text, wrap_x):
+        """把文字锚点收进当前窗口：返回调整后的 QPointF（图片坐标），保证文字渲染框完整在窗口内。
+        窗口尺寸固定（图片四周常驻拖字余量），所以字拖到头时是停住而不是去改窗口大小。"""
         import math
+        x, y = pt.x(), pt.y()
+        a = math.radians(self._rotation)
+        c, s = math.cos(a), math.sin(a)
+        for _ in range(3):
+            x0, y0, x1, y1 = self._text_window_rect(QPointF(x, y), text, wrap_x)
+            sx = sy = 0.0
+            if x0 < 1:
+                sx = 1 - x0
+            elif x1 > self.width() - 1:
+                sx = (self.width() - 1) - x1
+            if y0 < 1:
+                sy = 1 - y0
+            elif y1 > self.height() - 1:
+                sy = (self.height() - 1) - y1
+            if abs(sx) < 0.01 and abs(sy) < 0.01:
+                break
+            # 窗口坐标的位移量，用旋转矩阵的逆变换换回图片坐标
+            x += sx * c + sy * s
+            y += -sx * s + sy * c
+        return QPointF(x, y)
+
+    def _rotation_content_bbox(self):
+        """旋转后「图片 + 文字」整体的外接框，坐标相对图片中心。
+        文字是正着画的、以旋转后的锚点为左边缘向右延伸，所以 90° 旋转后
+        会伸出图片本身的外接矩形 —— 必须把它算进来，否则窗口太小、字被切掉。
+        返回 (left, top, right, bottom)。"""
+        import math
+        from PyQt5.QtGui import QFontMetrics
         w = self.origin_pix.width()
         h = self.origin_pix.height()
         a = math.radians(self._rotation % 360)
-        # 旋转后外接矩形
         bw = abs(w * math.cos(a)) + abs(h * math.sin(a))
         bh = abs(w * math.sin(a)) + abs(h * math.cos(a))
-        self._pad = 4
-        win_w = max(int(bw) + self._pad * 2, self.toolbar.width() + 16)
-        win_h = int(bh) + self.toolbar_h + 8
+        left, right = -bw / 2.0, bw / 2.0
+        top, bottom = -bh / 2.0, bh / 2.0
+        try:
+            fm = QFontMetrics(QFont("Microsoft YaHei", self.font_size, QFont.Bold))
+            line_h = int(self.font_size * 1.8)
+            for (pt, text, tcolor, wrap_x) in self.texts:
+                if not text:
+                    continue
+                max_w = self._wrap_max_width(wrap_x, fm)
+                lines = self._wrap_text(text, fm, max_w) or [text]
+                # 与 _text_window_rect 用同一套度量：水平用 horizontalAdvance，
+                # 垂直按实际 ascent/descent 算（17pt 字号的 ascent 有 30px，比 font_size 大）
+                tw = max([fm.horizontalAdvance(ln) for ln in lines] or [self.font_size])
+                total_h = len(lines) * line_h
+                dx = pt.x() - w / 2.0
+                dy = pt.y() - h / 2.0
+                rx = dx * math.cos(a) - dy * math.sin(a)
+                ry = dx * math.sin(a) + dy * math.cos(a)
+                top_y = ry - total_h / 2.0 + self.font_size - fm.ascent()
+                bot_y = ry - total_h / 2.0 + self.font_size + (len(lines) - 1) * line_h + fm.descent()
+                # 四面各留几像素余量（抗锯齿），避免"差几像素"被窗口裁掉
+                left = min(left, rx - 4)
+                right = max(right, rx + tw + 8)
+                top = min(top, top_y - 4)
+                bottom = max(bottom, bot_y + 4)
+        except Exception:
+            pass
+        return left, top, right, bottom
+
+    def _apply_content_layout(self, keep_image_global=False, keep_toolbar_global=False, expand=None):
+        """按「旋转后的图片 + 四周常驻拖字余量 M」重排窗口。
+        窗口尺寸只跟图片尺寸/旋转有关，跟文字当前被拖到哪无关 —— 拖字、松手都不再改窗口大小，
+        所以不会有"扩窗那一下"的白闪（resize 完到重画完之间系统会先露一帧白），也不会晃。
+        - keep_image_global：图片在屏幕上的位置钉死。
+        - keep_toolbar_global：工具栏（动作条）钉死在屏幕上（拖字过程中一动不动）。
+        - expand：保留参数只为兼容旧调用，余量现在已经常驻，不再需要临时扩。"""
+        w = self.origin_pix.width()
+        h = self.origin_pix.height()
+        import math as _math
+        M = self._TEXT_DRAG_MARGIN
+        a_rot = _math.radians(self._rotation % 360)
+        bw = abs(w * _math.cos(a_rot)) + abs(h * _math.sin(a_rot))
+        bh = abs(w * _math.sin(a_rot)) + abs(h * _math.cos(a_rot))
+        # 内容框 = 旋转后图片的外接框 + 四周 M 余量（文字最多被拖出图片边缘 M 像素）
+        left, right = -bw / 2.0 - M, bw / 2.0 + M
+        top, bottom = -bh / 2.0 - M, bh / 2.0 + M
+        cw = right - left
+        ch = bottom - top
+        pad = getattr(self, '_pad', 6)
+        tbw = self.toolbar.width()
+        tbh = self.toolbar.height()
+        # 图片当前屏幕位置（作为锚点）。坐标全用整数，重排多少次都不会累积取整漂移
+        pg = self.mapToGlobal(QPoint(int(round(self._pix_x)), int(round(self._pix_y))))
+        icx = pg.x() + w / 2.0
+        icy = pg.y() + h / 2.0
+        # 内容框（旋转后的图片+余量）屏幕范围
+        cl, cr = icx + left, icx + right
+        ct, cb = icy + top, icy + bottom
+        # 工具栏屏幕范围：拖字过程中钉在拖动开始时的位置；否则居中于图片、贴图片上边缘上方 48px
+        tb_anchor = getattr(self, '_tb_g', None) if keep_toolbar_global else None
+        if tb_anchor is None:
+            tb_x = icx - tbw / 2.0
+            tb_y = icy - bh / 2.0 - 48
+        else:
+            tb_x, tb_y = float(tb_anchor.x()), float(tb_anchor.y())
+        top_margin = 20
+        x0 = min(cl, tb_x) - pad
+        y0 = min(ct, tb_y) - top_margin
+        x1 = max(cr, tb_x + tbw) + pad
+        y1 = max(cb, tb_y + tbh) + pad
+        win_w = max(int(round(x1 - x0)), tbw + 16)
+        win_h = max(int(round(y1 - y0)), tbh + 8 + pad)
+        x0i, y0i = int(round(x0)), int(round(y0))
+        pix_x = int(round(pg.x() - x0i))
+        pix_y = int(round(pg.y() - y0i))
+        tb_local = QPointF(tb_x - x0i, tb_y - y0i)
+        # 几何完全没变：直接返回，别再 setFixedSize/move/整窗重绘
+        cur_tb = getattr(self, '_tb_local', None)
+        if (self.x() == x0i and self.y() == y0i
+                and self.width() == win_w and self.height() == win_h
+                and getattr(self, '_pix_x', None) == pix_x and getattr(self, '_pix_y', None) == pix_y
+                and cur_tb is not None
+                and abs(cur_tb.x() - tb_local.x()) < 0.5 and abs(cur_tb.y() - tb_local.y()) < 0.5):
+            self._last_bbox = (left, top, right, bottom)
+            return
+        self._in_layout = True
         self.setFixedSize(win_w, win_h)
-        # 让旋转后图片外接矩形顶部紧贴工具栏下方
-        cx = win_w / 2
-        cy = self.toolbar_h + 4 + bh / 2
-        self._pix_x = cx - w / 2
-        self._pix_y = cy - h / 2
+        self._pix_x = pix_x
+        self._pix_y = pix_y
+        self._content_left = cl - x0i
+        self._content_top = ct - y0i
+        self._tb_local = tb_local
+        self.move(x0i, y0i)
         self._layout_toolbar()
+        self._in_layout = False
+        self._last_bbox = (left, top, right, bottom)
+        # 记下工具栏当前的屏幕位置，下一次重排用它当锚点
+        self._tb_g = self.toolbar.mapToGlobal(QPoint(0, 0))
+        # 改完窗口尺寸马上同步重绘一帧，别让系统先拿空白底顶上
+        try:
+            self.repaint()
+        except Exception:
+            pass
+
+    def _max_text_extent(self):
+        """所有文字里最大的（宽, 高），和 _rotation_content_bbox 同一套字体度量"""
+        from PyQt5.QtGui import QFontMetrics
+        line_h = int(self.font_size * 1.8)
+        max_tw, max_th = 0, 0
+        try:
+            fm = QFontMetrics(QFont("Microsoft YaHei", self.font_size, QFont.Bold))
+            for (pt, text, tcolor, wrap_x) in self.texts:
+                if not text:
+                    continue
+                max_w = self._wrap_max_width(wrap_x, fm)
+                lines = self._wrap_text(text, fm, max_w) or [text]
+                tw = max([fm.horizontalAdvance(ln) for ln in lines] or [self.font_size])
+                th = max(len(lines), 1) * line_h
+                max_tw = max(max_tw, tw)
+                max_th = max(max_th, th)
+        except Exception:
+            pass
+        return max_tw, max_th
+
+    def _expand_window_for_text_drag(self):
+        """拖字时不再改窗口大小 —— 窗口一开始就预留了四周常驻余量（_TEXT_DRAG_MARGIN）。
+        保留这个入口只作兜底：真越界了也只是走一次同样的布局（几何不变，直接返回）。"""
+        self._text_drag_expanded = True
+        try:
+            self._apply_content_layout(keep_image_global=True, keep_toolbar_global=True)
+        except Exception:
+            self._text_drag_expanded = False
+            raise
+
+    def _adjust_for_rotation(self):
+        """旋转后重新计算窗口大小和图片位置：窗口要装得下旋转后的图片和所有文字，
+        工具栏始终对齐旋转后内容的上边缘。"""
+        if int(self._rotation) % 360 == 0:
+            # 转回正位：恢复标准边距
+            self._pad = self._NORMAL_PAD
+        else:
+            self._pad = 6
+        # 旋转后重新按内容摆放工具栏，不继承上一轮的屏幕位置
+        self._tb_g = None
+        self._tb_local = None
+        self._apply_content_layout()
         # 以旋转按钮为基点：旋转后让旋转按钮全局位置保持不变，
         # 工具栏和图片随窗口一起调整到以按钮为锚点的位置
         if hasattr(self, '_pre_btn_global'):
@@ -2289,6 +2763,28 @@ class AnnotateWindow(QWidget):
             dx = self._pre_btn_global.x() - cur.x()
             dy = self._pre_btn_global.y() - cur.y()
             self.move(self.x() + dx, self.y() + dy)
+            self._tb_g = self.toolbar.mapToGlobal(QPoint(0, 0))
+        # 旋转后，原先被拖出过图片的文字可能落到窗口余量之外：收回到窗口内（窗口不再被文字撑大）
+        for i, (pt, text, tcolor, wrap_x) in enumerate(self.texts):
+            cpt = self._clamp_text_pt_in_window(pt, text, wrap_x)
+            if abs(cpt.x() - pt.x()) > 0.01 or abs(cpt.y() - pt.y()) > 0.01:
+                self.texts[i] = (cpt, text, tcolor, wrap_x)
+
+    def _fit_content_to_window(self, keep_image_global=True, force=False):
+        """文字被拖到图片外/窗口外时，把窗口涨大到装得下它。
+        拖动过程中只涨不缩（反复伸缩会抖），松手时 force=True 再收紧成刚好贴边。"""
+        if force:
+            self._apply_content_layout(keep_image_global, keep_toolbar_global=True)
+            return
+        bb = self._rotation_content_bbox()
+        last = getattr(self, '_last_bbox', None)
+        if last is None or any(abs(a - b) > 0.5 for a, b in zip(bb, last)):
+            self._apply_content_layout(keep_image_global, keep_toolbar_global=True)
+
+    def _global_to_image(self, gpos):
+        """屏幕坐标 -> 图片内坐标（走全局坐标，窗口被重排后不会算歪）"""
+        o = self.mapToGlobal(QPoint(0, 0))
+        return self._screen_to_image(gpos.x() - o.x(), gpos.y() - o.y())
 
     def mousePressEvent(self, e):
         import math
@@ -2315,11 +2811,15 @@ class AnnotateWindow(QWidget):
                 return  # 点空白：保持翻译模式
         # 中键长按拖动窗口
         if e.button() == Qt.MiddleButton:
+            self._win_drag_pm = None
+            self._win_drag_pm = self._window_snapshot()
             self._drag_pos = e.globalPos() - self.frameGeometry().topLeft()
+            self._native_moving = False
+            self._drag_guard.start()
             return
         # 凸起把手：左键按住拖动整张图（移动窗口）
         if e.button() == Qt.LeftButton and self._bump_rect().contains(QPointF(e.pos())):
-            self._drag_pos = e.globalPos() - self.frameGeometry().topLeft()
+            self._start_window_drag(e)
             self.setCursor(Qt.ClosedHandCursor)
             return
         # 右键：吸取/切换已有文字/线条的颜色和笔宽
@@ -2398,11 +2898,18 @@ class AnnotateWindow(QWidget):
                 self.dragging_text_idx = i
                 self._drag_offset = pt_inner - pt
                 self._drag_start_pt = QPointF(pt.x(), pt.y())
+                # 记下拖动开始时动作条的位置：整个拖字过程它必须一动不动
+                self._tb_g = self.toolbar.mapToGlobal(QPoint(0, 0))
                 import copy
                 self._drag_before_snapshot = (copy.deepcopy(self.strokes), copy.deepcopy(self.texts))
                 return
-        if e.y() < self.toolbar_h:
-            self._drag_pos = e.globalPos() - self.frameGeometry().topLeft()
+        if e.y() < self._tb_strip_bottom():
+            # 工具栏已淡出时，先在原地唤起它，别把这一次点击当成拖窗口吞掉
+            if getattr(self, '_toolbar_hidden', False) or getattr(self, '_tb_alpha', 1.0) < 0.9:
+                self._show_toolbar()
+                self._suppress_drag = True
+                return
+            self._start_window_drag(e)
             return
         if getattr(self, '_text_mode', False):
             self._text_mode = False
@@ -2460,7 +2967,7 @@ class AnnotateWindow(QWidget):
                 self.setCursor(Qt.OpenHandCursor)
             elif (not getattr(self, '_text_mode', False)
                   and not getattr(self, '_voice_mode', False)
-                  and e.y() > self.toolbar_h
+                  and e.y() > self._tb_strip_bottom()
                   and self._stroke_at(self._screen_to_image(e.x(), e.y())) >= 0):
                 self.setCursor(Qt.SizeAllCursor)
             else:
@@ -2468,12 +2975,17 @@ class AnnotateWindow(QWidget):
         # 语音录音 / 翻译模式下不自动隐藏工具栏
         if self._translate_mode or getattr(self, '_voice_mode', False):
             self._idle_timer.stop()
-        elif e.y() > self.toolbar_h:
+        elif e.y() > self._tb_strip_bottom():
             self._idle_timer.start(1500)
         else:
             self._idle_timer.stop()
         if hasattr(self, '_drag_pos') and (e.buttons() & Qt.LeftButton or e.buttons() & Qt.MiddleButton):
+            if getattr(self, '_native_moving', False):
+                # 系统正在原生拖窗，这里再算一遍位置会和系统抢，造成抖动
+                return
             self.move(e.globalPos() - self._drag_pos)
+            # 整窗拖动后，工具栏的"钉住位置"要跟着更新，否则下次重排会把它拽回去
+            self._tb_g = self.toolbar.mapToGlobal(QPoint(0, 0))
             return
         pt_inner = self._screen_to_image(e.x(), e.y())
         if self.dragging_stroke_idx >= 0:
@@ -2485,9 +2997,29 @@ class AnnotateWindow(QWidget):
             return
         if self.dragging_text_idx >= 0:
             pt, text, tcolor, wrap_x = self.texts[self.dragging_text_idx]
-            new_pt = pt_inner - self._drag_offset
+            # 用全局坐标换算：拖着字把窗口撑大时窗口会移位，用局部坐标会越拖越偏
+            pt_inner_g = self._global_to_image(e.globalPos())
+            new_pt = pt_inner_g - self._drag_offset
+            # 限制拖动范围：字只能在图片外 MARGIN 像素内挪，不让它被拖到很远把窗口撑成巨无霸
+            M = self._TEXT_DRAG_MARGIN
+            w0 = self.origin_pix.width()
+            h0 = self.origin_pix.height()
+            new_pt = QPointF(min(max(new_pt.x(), -M), w0 + M),
+                             min(max(new_pt.y(), -M), h0 + M))
+            # 窗口尺寸固定（图片四周已常驻 M 余量）：字框不能超出窗口，超了就把锚点往回收，
+            # 而不是去改窗口大小 —— 窗口不再 resize，就不会有扩窗那一瞬间的白闪
+            new_pt = self._clamp_text_pt_in_window(new_pt, text, wrap_x)
+            if abs(new_pt.x() - pt.x()) < 0.01 and abs(new_pt.y() - pt.y()) < 0.01:
+                return
+            nx0, ny0, nx1, ny1 = self._text_window_rect(new_pt, text, wrap_x)
+            ox0, oy0, ox1, oy1 = self._text_window_rect(pt, text, wrap_x)
             self.texts[self.dragging_text_idx] = (new_pt, text, tcolor, wrap_x)  # wrap_x 不变，折行保持
-            self.update()
+            # 局部重绘：只刷「旧位置 + 新位置」的并集（整窗重画一次要 70ms，拖起来会卡）
+            ux0 = int(min(ox0, nx0)) - 8
+            uy0 = int(min(oy0, ny0)) - 8
+            ux1 = int(max(ox1, nx1)) + 8
+            uy1 = int(max(oy1, ny1)) + 8
+            self.update(QRect(ux0, uy0, ux1 - ux0, uy1 - uy0))
             return
         if self.current_stroke:
             color, width, pts, hand = _stroke_parts(self.current_stroke)
@@ -2520,6 +3052,14 @@ class AnnotateWindow(QWidget):
         # 只点击、没拖动 = 想选中这条线
         cand = getattr(self, '_click_cand', -1)
         self._click_cand = -1
+        if getattr(self, '_suppress_drag', False):
+            self._suppress_drag = False
+            try:
+                if hasattr(self, '_drag_pos'):
+                    del self._drag_pos
+            except Exception:
+                pass
+            return
         if self._rotating:
             self._rotating = False
             return
@@ -2544,6 +3084,7 @@ class AnnotateWindow(QWidget):
             return
         if hasattr(self, '_drag_pos'):
             del self._drag_pos
+            self._end_window_drag()
             self.unsetCursor()
         if self.dragging_text_idx >= 0:
             idx = self.dragging_text_idx
@@ -2559,6 +3100,9 @@ class AnnotateWindow(QWidget):
                 del self._drag_start_pt
             if hasattr(self, '_drag_before_snapshot'):
                 del self._drag_before_snapshot
+            # 拖字期间窗口是「一次性扩到最大范围」的，松手这里收紧成刚好装下内容
+            self._text_drag_expanded = False
+            self._fit_content_to_window(True, force=True)
             return
         if self.current_stroke:
             color, width, pts, hand = _stroke_parts(self.current_stroke)
@@ -2697,10 +3241,19 @@ class SelectOverlay(QWidget):
             _log_line("抓屏补漏异常: %s" % e)
         print("[截图] 遮罩已显示（画面已冻结）", flush=True)
 
+    def _fire_done(self):
+        cb = getattr(self, "_done_cb", None)
+        if callable(cb):
+            try:
+                cb()
+            except Exception as e:
+                _log_line("恢复旧截图窗失败: %r" % (e,))
+
     def mousePressEvent(self, e):
         if e.button() == Qt.RightButton:
             self.close()
             self.deleteLater()
+            self._fire_done()
             return
         self.origin = e.pos()
         self.rubber = QRect()
@@ -2710,6 +3263,7 @@ class SelectOverlay(QWidget):
         if e.key() == Qt.Key_Escape:
             self.close()
             self.deleteLater()
+            self._fire_done()
 
     def mouseMoveEvent(self, e):
         if e.buttons() & Qt.LeftButton:
@@ -2720,6 +3274,7 @@ class SelectOverlay(QWidget):
         print("[截图] 松开", self.rubber, flush=True)
         if self.rubber.width() < 5 or self.rubber.height() < 5:
             self.close()
+            self._fire_done()
             return
         # 遮罩里画的已经是冻结图，直接从冻结图里裁，不用再拍一次屏幕
         self.hide()
@@ -2735,6 +3290,8 @@ class SelectOverlay(QWidget):
             app._annotate_wins = []
         app._annotate_wins.append(win)
         win.destroyed.connect(lambda: app._annotate_wins.remove(win) if win in app._annotate_wins else None)
+        # 先把上一张（几张）截图窗恢复出来，再让新窗浮上去，保证新窗在最上面
+        self._fire_done()
         win.show()
         win.activateWindow()
         win.setFocus()
@@ -2768,6 +3325,52 @@ class SelectOverlay(QWidget):
 # ============================================================
 # 密钥配置向导（语音 / 翻译）
 # ============================================================
+def _query_mimo_balance(api_key, timeout=8):
+    """查小米 MiMo 账户余额。返回 (ok, 文本)。接口：GET /v1/platform/balance（sk- 开头的普通 Key）"""
+    from urllib.request import Request, urlopen
+    key = (api_key or "").strip()
+    if not key:
+        return False, "未填 Key"
+    if not key.startswith("sk-"):
+        return False, "需用 sk- 普通 Key（tp- 套餐 Key 查不了余额）"
+    req = Request("https://api.xiaomimimo.com/v1/platform/balance",
+                  headers={"Authorization": "Bearer " + key,
+                           "User-Agent": "SpeedScreenshot"})
+    with urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8", "ignore"))
+    infos = data.get("balance_infos") or []
+    if not infos:
+        return True, "接口返回空"
+    b = infos[0]
+    cur = b.get("currency", "CNY")
+    unit = "元" if cur == "CNY" else cur
+    total = b.get("total_available", "—")
+    cash = b.get("cash_balance", "—")
+    gift = b.get("gift_balance", "—")
+    txt = "总可用 %s %s（现金 %s / 赠金 %s）" % (total, unit, cash, gift)
+    if not data.get("is_available", True):
+        txt += " · 余额不足"
+    return True, txt
+
+
+class _BalanceWorker(QObject):
+    done = pyqtSignal(bool, str)
+
+    def __init__(self, key):
+        super().__init__()
+        self._key = key
+
+    def run(self):
+        try:
+            ok, txt = _query_mimo_balance(self._key)
+        except Exception as e:
+            ok, txt = False, "查询失败：%s" % (str(e)[:60],)
+        try:
+            self.done.emit(ok, txt)
+        except Exception:
+            pass
+
+
 class KeysDialog(QDialog):
     """给同事用的密钥配置窗口：粘贴自己的 key 即可，密钥只存本机。"""
 
@@ -2814,6 +3417,55 @@ class KeysDialog(QDialog):
         hint.setWordWrap(True)
         lay.addWidget(hint)
 
+        # ---- 余额（小米 MiMo 有官方查询接口；百度翻译开放平台没有，只能去控制台看）----
+        bal_row = QHBoxLayout()
+        bal_row.addWidget(QLabel("MiMo 余额："))
+        self.lbl_balance = QLabel("查询中…")
+        self.lbl_balance.setWordWrap(True)
+        self.lbl_balance.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_balance.setStyleSheet("color:#555;")
+        bal_row.addWidget(self.lbl_balance, 1)
+        self.btn_balance = QPushButton("刷新")
+        self.btn_balance.setFixedWidth(56)
+        self.btn_balance.clicked.connect(self._refresh_balance)
+        bal_row.addWidget(self.btn_balance)
+        lay.addLayout(bal_row)
+
+        self.lbl_tbalance = QLabel(
+            '百度翻译：<a href="https://fanyi-api.baidu.com/manage/charge">'
+            '控制台 → 财务中心</a> 看余额与已用字符（官方未开放余额接口）')
+        self.lbl_tbalance.setWordWrap(True)
+        self.lbl_tbalance.setOpenExternalLinks(True)
+        lay.addWidget(self.lbl_tbalance)
+
+        self._bal_thread = None
+        self._bal_worker = None
+        QTimer.singleShot(120, self._refresh_balance)
+
+    def _refresh_balance(self):
+        key = self.ed_mimo.text().strip()
+        if self._bal_thread is not None and self._bal_thread.isRunning():
+            return
+        self.lbl_balance.setText("查询中…")
+        self.btn_balance.setEnabled(False)
+        worker = _BalanceWorker(key)
+        from PyQt5.QtCore import QThread
+        th = QThread(self)
+        worker.moveToThread(th)
+        th.started.connect(worker.run)
+        worker.done.connect(self._on_balance)
+        worker.done.connect(th.quit)
+        self._bal_worker = worker
+        self._bal_thread = th
+        th.start()
+
+    def _on_balance(self, ok, txt):
+        try:
+            self.lbl_balance.setText(("" if ok else "（未取到）") + txt)
+            self.lbl_balance.setStyleSheet("color:#555;" if ok else "color:#c33;")
+        finally:
+            self.btn_balance.setEnabled(True)
+
         btns = QHBoxLayout()
         btns.addStretch(1)
         b_save = QPushButton("保存")
@@ -2824,6 +3476,13 @@ class KeysDialog(QDialog):
         btns.addWidget(b_save)
         btns.addWidget(b_cancel)
         lay.addLayout(btns)
+
+    def closeEvent(self, e):
+        th = self._bal_thread
+        if th is not None and th.isRunning():
+            th.quit()
+            th.wait(1500)
+        super().closeEvent(e)
 
     def _save(self):
         mimo = self.ed_mimo.text().strip()
@@ -3635,7 +4294,9 @@ def _autostart_enabled():
     if rc == 0:
         return True
     p = _autostart_vbs_path()
-    return bool(p is not None and p.exists())
+    if p is not None and p.exists():
+        return True
+    return bool(_autostart_command_in_registry())
 
 
 def _delete_legacy_autostart():
@@ -3658,10 +4319,24 @@ def _delete_legacy_autostart():
         pass
 
 
+def _write_autostart_registry():
+    """兜底二：写 HKCU 的 Run 项。免管理员，但同样是普通权限启动。"""
+    import winreg
+    try:
+        cmd = _autostart_command()
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _AUTOSTART_RUN_KEY,
+                                0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, _AUTOSTART_VALUE, 0, winreg.REG_SZ, cmd)
+        return True
+    except Exception as e:
+        _log_line("写注册表启动项失败: %s" % e)
+        return False
+
+
 def _set_autostart(enabled):
     """开启：优先建「登录时触发 + 最高权限」计划任务（需要管理员）；
-    建不了就退回启动文件夹 VBS（免管理员，代价是 CAD 以管理员身份运行时光键可能被 UIPI 掐掉）。
-    返回值："task" 计划任务 / "vbs" 启动文件夹 / "off" 已关闭 / "" 失败。"""
+    建不了依次退回启动文件夹 VBS、注册表 Run 项（都免管理员）。
+    返回值："task" 计划任务 / "vbs" 启动文件夹 / "reg" 注册表 / "off" 已关闭 / "" 失败。"""
     _delete_legacy_autostart()
     if not enabled:
         rc, out = _run_schtasks(["/delete", "/tn", _AUTOSTART_TASK, "/f"])
@@ -3679,6 +4354,10 @@ def _set_autostart(enabled):
     if _write_autostart_vbs():
         _log_line("开机自启：已退回启动文件夹 VBS（普通权限）")
         return "vbs"
+    # VBS 被安全软件拦掉时再试注册表 Run 项
+    if _write_autostart_registry():
+        _log_line("开机自启：已退回注册表 Run 项（普通权限）")
+        return "reg"
     return ""
 
 
@@ -3697,6 +4376,9 @@ class MainApp(QObject):
         self.listener = None
         self._hotkey_modal = False   # 正在设置快捷键时为 True，热键监听暂停
         self._modal_depth = 0        # 有模态弹窗时 >0，此时热键不触发截图
+        self._notices = []           # 非模态提示框引用（提示框开着也照样能截图）
+        self._suspended_wins = []    # 截图时临时藏起来的旧截图窗（选完原样恢复）
+        self._width_before = None    # 拖笔宽滑块前的快照，松手时记一次撤销
         # 键盘钩子线程绝不直接碰 Qt/COM：只打一个线程安全旗子，
         # 由主线程 60ms 轮询取走再截图（否则 CAD 等进程占着输入同步时
         # 会抛 0x8001010D RPC_E_CANTCALLOUT_ININPUTSYNCCALL 把钩子线程带崩）
@@ -3818,29 +4500,38 @@ class MainApp(QObject):
         ver = str(payload.get("version") or "")
         notes = str(payload.get("notes") or "").strip()
         try:
-            box = QMessageBox()
-            box.setWindowTitle("发现新版本 v%s" % ver)
-            box.setIcon(QMessageBox.Information)
-            box.setText("快速截图有新版本可用：v%s → v%s" % (APP_VERSION, ver))
+            box = QMessageBox(QMessageBox.Information, "发现新版本 v%s" % ver,
+                              "快速截图有新版本可用：v%s → v%s" % (APP_VERSION, ver),
+                              QMessageBox.NoButton, None)
+            box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
             info = notes if notes else "（未提供更新说明）"
             box.setInformativeText(info + "\n\n更新会下载新版并自动重启程序，当前截图不会被保存到别处。")
             yes = box.addButton("立即更新", QMessageBox.AcceptRole)
             later = box.addButton("稍后再说", QMessageBox.RejectRole)
             box.setDefaultButton(yes)
-            self._modal(box.exec_)
-            if box.clickedButton() is yes:
-                self._apply_update(payload)
-            else:
-                cfg = CONFIG.setdefault("update", {})
-                cfg["snooze_until"] = int(time.time()) + 24 * 3600
-                _save_config()
+
+            def _on_click(btn):
+                if btn is yes:
+                    self._apply_update(payload)
+                else:
+                    cfg = CONFIG.setdefault("update", {})
+                    cfg["snooze_until"] = int(time.time()) + 24 * 3600
+                    _save_config()
+
+            box.buttonClicked.connect(_on_click)
+            box.setAttribute(Qt.WA_DeleteOnClose, True)
+            self._notices.append(box)
+            box.show()          # 非模态：弹着的时候照样能按热键截图
+            box.raise_()
+            box.activateWindow()
         except Exception as e:
             _log_line("更新提示异常: %r" % (e,))
 
     def _apply_update(self, payload):
         if not getattr(sys, "frozen", False):
-            QMessageBox.information(None, "快速截图",
-                                    "当前是源码运行模式，不能自我替换。\n打包成 exe 后再点立即更新即可自动升级。")
+            self._notice("快速截图",
+                         "当前是源码运行模式，不能自我替换。\n打包成 exe 后再点立即更新即可自动升级。",
+                         QMessageBox.Information)
             return
         self.tray.showMessage("快速截图", "正在下载新版本，完成后自动重启…",
                               QSystemTrayIcon.Information, 4000)
@@ -3866,7 +4557,7 @@ class MainApp(QObject):
             try:
                 if not checked:
                     msg = "已关闭开机自动启动"
-                elif mode == "vbs":
+                elif mode in ("vbs", "reg"):
                     msg = ("已设置为开机自启（普通权限启动）。\n"
                            "如果 CAD 以管理员身份运行，热键可能失效；"
                            "需要更高权限可手动在「任务计划程序」里把「快速截图」设为最高权限。")
@@ -3877,9 +4568,8 @@ class MainApp(QObject):
                 pass
         else:
             self.act_autostart.setChecked(not bool(checked))
-            self._modal(
-                QMessageBox.warning,
-                None, "设置失败",
+            self._notice(
+                "设置失败",
                 "开机自启没有设置成功，可能被安全软件拦截。\n"
                 "可以稍后再试一次，或手动把「快速截图.exe」的快捷方式放进启动文件夹。")
 
@@ -3913,11 +4603,12 @@ class MainApp(QObject):
         self._hotkey_str = hotkey_str
         if not hotkey_str:
             self.act_shot.setText("截图 (未设置)")
-            from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.information(None, "欢迎使用截图工具",
+            self._notice(
+                "欢迎使用截图工具",
                 "首次使用，请先设置快捷键。\n\n"
                 "右键点击右下角托盘图标 → 设置快捷键\n"
-                "然后按下你想要的组合键（如 Alt+A）。")
+                "然后按下你想要的组合键（如 Alt+A）。",
+                QMessageBox.Information)
             return
         self._start_listener()
         self.act_shot.setText(f"截图 ({hotkey_str})")
@@ -4139,13 +4830,103 @@ class MainApp(QObject):
         finally:
             self._modal_depth = max(0, self._modal_depth - 1)
 
+    def _notice(self, title, text, icon=QMessageBox.Warning):
+        """非模态提示框：不阻塞、不吞热键，弹着的时候照样能截图。
+        关键点是不用 exec_()，否则模态循环会挡住遮罩，出现"变灰只能按 ESC"。"""
+        try:
+            box = QMessageBox(icon, title, text, QMessageBox.Ok, None)
+            box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+            box.setAttribute(Qt.WA_DeleteOnClose, True)
+            box.finished.connect(lambda _=0: None)
+
+            def _drop():
+                try:
+                    if box in self._notices:
+                        self._notices.remove(box)
+                except Exception:
+                    pass
+            box.destroyed.connect(lambda *_: _drop())
+            self._notices.append(box)
+            box.show()
+            box.raise_()
+            box.activateWindow()
+            return box
+        except Exception as e:
+            _log_line("提示框显示失败: %r" % (e,))
+            return None
+
+    def _suspend_old_overlay(self):
+        """截图前只做必要的“让路”准备：已经打开的标注窗（AnnotateWindow）一律保持显示，
+        多张同时开着照常可见。只收掉它们身上开着的色盘 ——
+        色盘是 Qt.Popup，会独占鼠标/键盘抓取，不收掉新遮罩就点不动。"""
+        from PyQt5.QtWidgets import QApplication
+
+        def _alive(w):
+            try:
+                from PyQt5 import sip
+                return not sip.isdeleted(w)
+            except Exception:
+                return True
+
+        wins = []
+        try:
+            wins = list(getattr(QApplication.instance(), "_annotate_wins", None) or [])
+        except Exception:
+            wins = []
+        for w in wins:
+            if not _alive(w):
+                continue
+            try:
+                pop = getattr(w, "color_popup", None)
+                if pop is not None and pop.isVisible():
+                    pop.hide()
+                    pop.close()
+            except Exception as e:
+                _log_line("收起旧窗色盘失败: %r" % (e,))
+
+        # 上一轮选区遮罩（如果还挂着）收掉，它自己那层没有保留价值
+        old = getattr(self, "overlay", None)
+        self.overlay = None
+        if old is not None and _alive(old) and old.isVisible():
+            try:
+                old.hide()
+                old.deleteLater()
+            except Exception as e:
+                _log_line("隐藏旧遮罩失败: %r" % (e,))
+
+        try:
+            QApplication.processEvents()
+        except Exception:
+            pass
+
+    def _pin_overlay_on_top(self, w):
+        """把新遮罩钉在置顶层最上面：旧标注窗也是置顶窗，靠 SetWindowPos 强制压上去，
+        这样点在旧窗区域时落在遮罩上，不会变成拖动旧窗。"""
+        try:
+            import ctypes
+            HWND_TOPMOST = ctypes.c_void_p(-1)
+            SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
+            ctypes.windll.user32.SetWindowPos(
+                ctypes.c_void_p(int(w.winId())), HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        except Exception as e:
+            _log_line("遮罩置顶失败: %r" % (e,))
+
     def _do_capture(self):
         if self._modal_depth > 0:
             _log_line("有弹窗打开，忽略本次截图热键")
             return
+        self._suspend_old_overlay()
         print("[截图] 触发", flush=True)
         self.overlay = SelectOverlay()
         self.overlay.show()
+        self._pin_overlay_on_top(self.overlay)
+        try:
+            from PyQt5.QtWidgets import QApplication
+            QApplication.processEvents()
+        except Exception:
+            pass
+        self.overlay.raise_()
         self.overlay.activateWindow()
         self.overlay.setFocus()
 
