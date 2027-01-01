@@ -185,7 +185,7 @@ print(f"[启动] 百度翻译" + ("已配置" if TRANS_APPID and TRANS_SECRET el
 # 自动升级：读更新源里的 version.json，有新版本就提示，确认后下载替换重启
 # 更新源可以是共享盘目录（\\server\share\快速截图）或 http(s) 地址
 # ============================================================
-APP_VERSION = "1.6.2"
+APP_VERSION = "1.6.3"
 EXE_NAME = "快速截图.exe"
 
 
@@ -4599,11 +4599,37 @@ class MainApp(QObject):
             self._relaunch()
 
     def _relaunch(self):
-        """重启自己：打包版直接拉起 exe，源码版用当前 python 解释器重开脚本。"""
+        """重启自己。
+
+        打包版由临时 PowerShell 脚本等旧进程完全退出、再延迟一小段时间拉起，
+        避免新旧实例并发：带 360/火绒 等实时防护的机器上，并发时新进程解压到
+        TEMP 的界面组件 dll 来不及放行，会导致 qwindows 平台插件加载失败。
+        源码版仍用当前 python 解释器重开脚本。
+        """
         try:
-            import subprocess
+            import subprocess, tempfile
             if getattr(sys, 'frozen', False):
-                subprocess.Popen([sys.executable])
+                cur = Path(sys.executable)
+                ps1 = Path(tempfile.gettempdir()) / ("ss_relaunch_%d.ps1" % os.getpid())
+                ps1.write_text(
+                    "$ErrorActionPreference='SilentlyContinue'\r\n"
+                    "$self = %d\r\n"
+                    "while (Get-Process -Id $self -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 300 }\r\n"
+                    "Start-Sleep -Milliseconds 800\r\n"
+                    "Start-Process -FilePath '%s'\r\n"
+                    "Start-Sleep -Milliseconds 500\r\n"
+                    "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force\r\n"
+                    % (os.getpid(), str(cur).replace("'", "''")),
+                    encoding="utf-8-sig")
+                ps_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                                      "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+                if not os.path.exists(ps_exe):
+                    ps_exe = "powershell"
+                subprocess.Popen(
+                    [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass",
+                     "-WindowStyle", "Hidden", "-File", str(ps1)],
+                    creationflags=0x08000000,   # CREATE_NO_WINDOW
+                    close_fds=True)
             else:
                 script = str(Path(__file__).resolve())
                 subprocess.Popen([sys.executable, script], cwd=str(Path(script).parent))

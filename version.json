@@ -1,9 +1,9 @@
 {
-  "version": "1.6.2",
-  "notes": "1. 修复：配置密钥窗口打开即有「保存」按钮，填入的 API 关闭窗口不再丢失；2. 修复：手动「检查更新」改为弹窗明确提示「已是最新 / 检查失败」，不再只靠右下角气泡。",
-  "exe": "https://github.com/skeatx/speed-screenshot/releases/download/v1.6.2/SpeedScreenshot.exe",
-  "mirror": "https://gh-proxy.com/https://github.com/skeatx/speed-screenshot/releases/download/v1.6.2/SpeedScreenshot.exe",
-  "sha256": "21c5568b3d7006b9d0943c8629fa321db54919f7636be0804ce3574a98468898",
-  "releasedAt": "2027-01-01 19:54",
+  "version": "1.6.3",
+  "notes": "修复：保存密钥后的重启改为先完全退出、延迟再拉起，避免装有 360/火绒 的电脑重启时报 Qt 平台插件加载失败。",
+  "exe": "https://github.com/skeatx/speed-screenshot/releases/download/v1.6.3/SpeedScreenshot.exe",
+  "mirror": "https://gh-proxy.com/https://github.com/skeatx/speed-screenshot/releases/download/v1.6.3/SpeedScreenshot.exe",
+  "sha256": "607ade61853b01e7610fe684308ee0e5516e9b0943e15f920727fb8dc80d6d61",
+  "releasedAt": "2027-01-01 21:21",
   "sizeMB": 54.6
 }

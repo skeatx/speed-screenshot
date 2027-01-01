@@ -30,12 +30,12 @@
 
 ```json
 {
-  "version": "1.6.2",
+  "version": "1.6.3",
   "notes": "更新说明",
-  "exe": "https://github.com/skeatx/speed-screenshot/releases/download/v1.6.2/SpeedScreenshot.exe",
-  "mirror": "https://gh-proxy.com/https://github.com/skeatx/speed-screenshot/releases/download/v1.6.2/SpeedScreenshot.exe",
+  "exe": "https://github.com/skeatx/speed-screenshot/releases/download/v1.6.3/SpeedScreenshot.exe",
+  "mirror": "https://gh-proxy.com/https://github.com/skeatx/speed-screenshot/releases/download/v1.6.3/SpeedScreenshot.exe",
   "sha256": "<安装包 sha256>",
-  "releasedAt": "2027-01-01 19:54",
+  "releasedAt": "2027-01-01 21:21",
   "sizeMB": 54.6
 }
 ```
