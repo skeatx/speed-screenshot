@@ -10,9 +10,8 @@
 
 ## 下载 / Download
 
-- 下载页 Landing page — https://skeatx.github.io/speed-screenshot/
 - Releases — https://github.com/skeatx/speed-screenshot/releases/latest
-- 国内加速镜像 Mirror — `https://ghfast.top/` + 上面的 Releases 地址
+- 国内加速镜像 Mirror — `https://gh-proxy.com/` + 上面的 Releases 地址
 
 下载后改名为 `快速截图.exe` 放在固定文件夹，双击即用，无需安装。Rename the downloaded file to `快速截图.exe` and keep it in a fixed folder; double-click to run.
 
@@ -27,16 +26,16 @@
 
 ## 自动更新 / Auto-update
 
-启动 20 秒后检查一次，之后每 6 小时一次。版本清单 / Manifest: `https://skeatx.github.io/speed-screenshot/version.json`
+启动 20 秒后检查一次，之后每 6 小时一次。版本清单 / Manifest: `https://cdn.jsdelivr.net/gh/skeatx/speed-screenshot@main/version.json`
 
 ```json
 {
-  "version": "1.6.0",
+  "version": "1.6.1",
   "notes": "更新说明",
-  "exe": "https://github.com/skeatx/speed-screenshot/releases/download/v1.6.0/SpeedScreenshot.exe",
-  "mirror": "https://ghfast.top/<同一个地址>",
+  "exe": "https://github.com/skeatx/speed-screenshot/releases/download/v1.6.1/SpeedScreenshot.exe",
+  "mirror": "https://gh-proxy.com/https://github.com/skeatx/speed-screenshot/releases/download/v1.6.1/SpeedScreenshot.exe",
   "sha256": "<安装包 sha256>",
-  "releasedAt": "2026-12-27 17:25",
+  "releasedAt": "2027-01-01 14:50",
   "sizeMB": 54.6
 }
 ```
