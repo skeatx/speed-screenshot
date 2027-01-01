@@ -185,7 +185,7 @@ print(f"[启动] 百度翻译" + ("已配置" if TRANS_APPID and TRANS_SECRET el
 # 自动升级：读更新源里的 version.json，有新版本就提示，确认后下载替换重启
 # 更新源可以是共享盘目录（\\server\share\快速截图）或 http(s) 地址
 # ============================================================
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.6.2"
 EXE_NAME = "快速截图.exe"
 
 
@@ -3442,6 +3442,18 @@ class KeysDialog(QDialog):
         self._bal_worker = None
         QTimer.singleShot(120, self._refresh_balance)
 
+        # ---- 保存 / 取消按钮：窗口一打开就要有，不能等余额回调才创建 ----
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        b_save = QPushButton("保存")
+        b_cancel = QPushButton("取消")
+        b_save.setDefault(True)
+        b_save.clicked.connect(self._save)
+        b_cancel.clicked.connect(self.reject)
+        btns.addWidget(b_save)
+        btns.addWidget(b_cancel)
+        lay.addLayout(btns)
+
     def _refresh_balance(self):
         key = self.ed_mimo.text().strip()
         if self._bal_thread is not None and self._bal_thread.isRunning():
@@ -3465,17 +3477,6 @@ class KeysDialog(QDialog):
             self.lbl_balance.setStyleSheet("color:#555;" if ok else "color:#c33;")
         finally:
             self.btn_balance.setEnabled(True)
-
-        btns = QHBoxLayout()
-        btns.addStretch(1)
-        b_save = QPushButton("保存")
-        b_cancel = QPushButton("取消")
-        b_save.setDefault(True)
-        b_save.clicked.connect(self._save)
-        b_cancel.clicked.connect(self.reject)
-        btns.addWidget(b_save)
-        btns.addWidget(b_cancel)
-        lay.addLayout(btns)
 
     def closeEvent(self, e):
         th = self._bal_thread
@@ -4481,14 +4482,26 @@ class MainApp(QObject):
         except Exception as e:
             _log_line("检查更新异常: %r" % (e,))
 
+    def _manual_notice(self, text, warn=False):
+        """手动检查更新后的明确反馈：置顶弹窗，不用托盘气泡，避免被系统通知抑制而看不到。"""
+        try:
+            box = QMessageBox(QMessageBox.Warning if warn else QMessageBox.Information,
+                              "快速截图", text, QMessageBox.Ok, None)
+            box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+            box.setAttribute(Qt.WA_DeleteOnClose, True)
+            self._notices.append(box)
+            box.show()
+            box.raise_()
+            box.activateWindow()
+        except Exception as e:
+            _log_line("手动提示弹窗异常: %r" % (e,))
+
     def _on_update_found(self, payload):
         if payload.get("_manual_none"):
-            self.tray.showMessage("快速截图", "已经是最新版本 v%s。" % APP_VERSION,
-                                  QSystemTrayIcon.Information, 4000)
+            self._manual_notice("已经是最新版本 v%s。" % APP_VERSION)
             return
         if payload.get("_manual_fail"):
-            self.tray.showMessage("快速截图", "检查更新失败：更新源访问不到（网络或共享盘路径）。",
-                                  QSystemTrayIcon.Warning, 5000)
+            self._manual_notice("检查更新失败：更新源访问不到（网络不通或共享盘路径有误）。", warn=True)
             return
         if payload.get("_dl_fail"):
             self.tray.showMessage("快速截图", "更新包下载失败，已保持当前版本。详见运行日志。",
